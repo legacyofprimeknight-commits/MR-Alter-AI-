@@ -11,8 +11,28 @@ interface Message {
     content: string;
 }
 
+const ensureApiKey = (provider: 'google' | 'alter') => {
+    if (provider === 'google' && !GOOGLE_API_KEY) {
+        throw new Error('Missing VITE_GOOGLE_API_KEY. Add it to your .env file and restart the app.');
+    }
+
+    if (provider === 'alter' && !CEREBRAS_API_KEY) {
+        throw new Error('Missing VITE_CEREBRAS_API_KEY. Add it to your .env file and restart the app.');
+    }
+};
+
+const extractErrorText = async (response: Response): Promise<string> => {
+    try {
+        const body = await response.json();
+        return body?.error?.message || body?.message || JSON.stringify(body);
+    } catch {
+        return response.statusText || 'Unknown API error';
+    }
+};
+
 export const generateTitle = async (userMessage: string): Promise<string> => {
     try {
+        ensureApiKey('alter');
         const response = await fetch(CEREBRAS_API_URL, {
             method: 'POST',
             headers: { 'Authorization': `Bearer ${CEREBRAS_API_KEY}`, 'Content-Type': 'application/json' },
@@ -26,15 +46,21 @@ export const generateTitle = async (userMessage: string): Promise<string> => {
                 max_tokens: 20
             })
         });
+
+        if (!response.ok) {
+            return "New Conversation";
+        }
+
         const data = await response.json();
         return data.choices?.[0]?.message?.content?.trim() || "New Conversation";
-    } catch (e) {
+    } catch {
         return "New Conversation";
     }
 };
 
 export const transcribeAudio = async (base64Audio: string): Promise<string> => {
     try {
+        ensureApiKey('google');
         const response = await fetch(`${GOOGLE_API_URL_BASE}/gemini-1.5-flash:generateContent?key=${GOOGLE_API_KEY}`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -47,6 +73,11 @@ export const transcribeAudio = async (base64Audio: string): Promise<string> => {
                 }]
             })
         });
+
+        if (!response.ok) {
+            throw new Error(`Transcription failed: ${await extractErrorText(response)}`);
+        }
+
         const data = await response.json();
         return data.candidates?.[0]?.content?.parts?.[0]?.text || "";
     } catch (error) {
@@ -57,11 +88,14 @@ export const transcribeAudio = async (base64Audio: string): Promise<string> => {
 
 export const fetchResponse = async (history: Message[], systemPrompt: string, currentModel: string, allModels: any[]): Promise<string> => {
     const tryFetch = async (modelName: string, provider: string) => {
+        const normalizedProvider = provider === 'google' ? 'google' : 'alter';
+        ensureApiKey(normalizedProvider);
+
         const messagesPayload = systemPrompt
             ? [{ role: 'system', content: systemPrompt }, ...history]
             : [{ role: 'system', content: MAIN_SYSTEM_PROMPT }, ...history];
 
-        if (provider === 'google') {
+        if (normalizedProvider === 'google') {
             const geminiContents = messagesPayload
                 .filter(m => m.role !== 'system')
                 .map(m => ({
@@ -80,28 +114,28 @@ export const fetchResponse = async (history: Message[], systemPrompt: string, cu
                     generationConfig: { temperature: 0.7, maxOutputTokens: 2048 }
                 })
             });
-            if (!response.ok) throw new Error(`Gemini API Error ${response.status}`);
+            if (!response.ok) throw new Error(`Gemini API Error ${response.status}: ${await extractErrorText(response)}`);
             const data = await response.json();
             return data.candidates?.[0]?.content?.parts?.[0]?.text || "No response content.";
-        } else {
-            const response = await fetch(CEREBRAS_API_URL, {
-                method: 'POST',
-                headers: {
-                    'Authorization': `Bearer ${CEREBRAS_API_KEY}`,
-                    'Content-Type': 'application/json'
-                },
-                body: JSON.stringify({
-                    messages: messagesPayload,
-                    model: modelName,
-                    temperature: 0.7,
-                    max_tokens: 2048,
-                    stream: false
-                })
-            });
-            if (!response.ok) throw new Error(`Cerebras API Error ${response.status}`);
-            const data = await response.json();
-            return data.choices?.[0]?.message?.content || "No response content.";
         }
+
+        const response = await fetch(CEREBRAS_API_URL, {
+            method: 'POST',
+            headers: {
+                'Authorization': `Bearer ${CEREBRAS_API_KEY}`,
+                'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({
+                messages: messagesPayload,
+                model: modelName,
+                temperature: 0.7,
+                max_tokens: 2048,
+                stream: false
+            })
+        });
+        if (!response.ok) throw new Error(`Cerebras API Error ${response.status}: ${await extractErrorText(response)}`);
+        const data = await response.json();
+        return data.choices?.[0]?.message?.content || "No response content.";
     };
 
     const activeModelObj = allModels.find(m => m.id === currentModel) || allModels[0];
@@ -111,12 +145,11 @@ export const fetchResponse = async (history: Message[], systemPrompt: string, cu
         console.warn(`Model failed, fallback...`, primaryError);
         if (currentModel === 'llama-3.3-70b') {
             try {
-                return await tryFetch('llama3.1-8b', 'cerebras');
-            } catch (fbError) {
-                throw new Error("Models failed.");
+                return await tryFetch('llama3.1-8b', 'alter');
+            } catch {
+                throw new Error("Primary and fallback models failed.");
             }
-        } else {
-            throw primaryError;
         }
+        throw primaryError;
     }
 };
